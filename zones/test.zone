@@ -1,0 +1,18 @@
+; 固定测试区。主上游在每次 TCP AXFR 时重新读取本文件，
+; 值班员修改 serial / A 记录后，到网页发起“整区刷新”即可同步到备上游。
+$ORIGIN corp.local.
+$TTL 60
+
+@       IN      SOA     ns1.corp.local. admin.corp.local. (
+                        2026112601      ; serial（32 位循环序列号）
+                        7200            ; refresh
+                        3600            ; retry
+                        1209600         ; expire
+                        30 )            ; minimum / 否定缓存 TTL
+
+@       IN      NS      ns1.corp.local.
+
+ns1     IN      A       10.10.0.1
+www     IN      A       10.10.0.10
+git     IN      A       10.10.0.20
+app     IN      A       10.10.0.30

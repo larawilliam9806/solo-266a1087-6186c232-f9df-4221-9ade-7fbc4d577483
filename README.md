@@ -1,8 +1,54 @@
 # 内网 DNS 转发演示（FastAPI + dnslib）
 
-一个面向运维场景的 DNS 转发小工具：网页上维护 **后缀 → 上游** 规则，试查 A 记录，
-页面展示应答地址或 NXDOMAIN、命中的上游以及缓存命中情况。配套两个**可在线调整答复延迟**
-的本地 mock 上游，一条 `docker compose up` 即可启动整套环境。
+一个面向运维场景的 DNS 小工具：网页上维护 **后缀 → 上游** 规则，试查 A 记录，
+页面展示应答地址或 NXDOMAIN、命中的上游以及缓存命中情况。配套两个本地上游，
+一条 `docker compose up` 即可启动整套环境。其中 **upstream-a 是主上游**
+（从挂载的本地区文件读取固定测试区，经 TCP AXFR 多消息传区），
+**upstream-b 是备上游**（持有“在用区”并给权威应答，网页可发起整区刷新、
+查看在用序列号，并可绕开转发缓存直查它的 A 记录）。
+
+## 备上游整区刷新（AXFR）
+
+固定测试区为 `corp.local`，区文件在 [`zones/test.zone`](zones/test.zone)：
+
+- **主上游 upstream-a**：每次收到 AXFR（以及每次普通查询）都重新读区文件，
+  因此直接改宿主机上的 `zones/test.zone`（改 serial、增删 A）后，
+  下一次刷新立即生效，无需重建镜像。AXFR 默认每条 DNS 消息只放 1 条 RR
+  （`AXFR_CHUNK_SIZE` 可调），整区传送天然跨多条 TCP DNS 消息。
+- **备上游 upstream-b**：
+  - 初始 **无副本**，网页状态显示“无副本”，DNS 对该区回 `SERVFAIL`（区外名字仍走 mock 派生应答）；
+  - 刷新时通过 TCP AXFR 收齐整区，按 TCP 2 字节长度前缀重组任意多条消息；
+  - 只有校验 **第一条和最后一条都是 `corp.local` 的 SOA、且内容完全一致**
+    （owner/mname/rname/五段 times/TTL/CLASS）后，才把新快照整体切换为“在用区”；
+  - **传送期间 DNS 照常由旧区权威应答**（不可变快照 + 引用原子切换）；
+  - 传送中断、超时、首尾 SOA 缺失/不一致 → 本次失败，**继续沿用旧区**；
+  - **刷新可重叠**：每次刷新独立收区，收齐后不必等待其他传送，立刻进入短临界区，
+    以 **启用那一刻的在用序列号** 为基准决定是否换区；
+  - 序列号按 **RFC 1982 的 32 位循环序号** 比较（`dns_forwarder/rfc1982.py` /
+    `serial_relation`）：只启用明确更新的副本；**相同**、或 **恰差半圈（2³¹）**
+    （比较未定义）时一律沿用在用副本。
+- **网页**：顶部“备上游整区刷新”面板可一键刷新、查看结果原因、在用序列号 / 无副本、
+  在途刷新数和当前在用 A 记录；旁边的“直查备上游 A”直接发 DNS 到 upstream-b，
+  **完全不经过转发解析器和 TTL 缓存**，并显示 AA 权威标志。
+
+### 不启动 Docker 的本地端到端验证
+
+```bash
+pip install -r requirements.txt pytest httpx
+
+# 主上游（终端 1）
+ROLE=primary DNS_PORT=5353 CONTROL_PORT=18081 BIND_ADDR=127.0.0.1 \
+  ZONE_FILE=$PWD/zones/test.zone AXFR_CHUNK_SIZE=1 \
+  python -m mock_upstream.server
+
+# 备上游（终端 2）
+ROLE=secondary DNS_PORT=5354 CONTROL_PORT=18082 BIND_ADDR=127.0.0.1 \
+  PRIMARY_HOST=127.0.0.1 PRIMARY_DNS_PORT=5353 ZONE_NAME=corp.local \
+  python -m mock_upstream.server
+
+curl -X POST http://127.0.0.1:18082/zone/refresh
+curl http://127.0.0.1:18082/zone/status
+```
 
 ## 功能与语义
 
@@ -31,16 +77,21 @@
 
 ```
 dns_forwarder/
-  main.py        FastAPI 入口（页面 + 规则/上游/缓存/解析 API）
+  main.py        FastAPI 入口（页面 + 规则/上游/缓存/解析/整区同步 API）
   rules.py       规则表：最长匹配、版本号、陈旧判定
   cache.py       TTL 缓存（正向 + 否定）、惰性过期、精确剔除
   resolver.py    异步解析编排：线程池查询、陈旧丢弃重查
-  dns_query.py   dnslib UDP 查询、RCODE/TTL 解析
+  dns_query.py   dnslib UDP/TCP 查询、RCODE/TTL/AA 解析
+  zone_transfer.py  32 位循环序列号、区模型/区文件、TCP AXFR 收发与首尾 SOA 校验、
+                    SecondaryZone 在用区与可重叠刷新、主 AXFR TCP 服务、权威 Resolver
+  rfc1982.py     循环序列号工具的兼容入口（规范实现在 zone_transfer.py）
   upstream.py    上游注册表与延迟控制口客户端
   static/index.html  单页前端（无构建步骤）
+zones/test.zone  固定测试区（主上游每次 AXFR 重新读取，compose 挂载 ./zones）
 mock_upstream/
-  server.py      mock DNS 上游（dnslib）+ HTTP 延迟控制口
-tests/           26 个 pytest 用例（规则/缓存/TTL/陈旧丢弃/精确清缓存/API）
+  server.py      三种角色：mock（默认）/ primary（区文件 + AXFR）/ secondary（在用区权威）
+tests/           79 个 pytest 用例（规则/缓存/TTL/陈旧丢弃/精确清缓存/API/
+                 循环序列号/AXFR 多消息/首尾 SOA/重叠刷新/换区与删记录）
 docker-compose.yml
 Dockerfile
 ```
@@ -52,9 +103,19 @@ Dockerfile
 ```bash
 docker compose up --build
 # 页面：http://localhost:8000
-# 上游 A 控制口：localhost:8301 ，上游 B：localhost:8302
-# 上游 DNS（可选调试）：A=localhost:5301/udp，B=localhost:5302/udp
+# 上游 A（主）控制口：localhost:8301 ，上游 B（备）控制口：localhost:8302
+# 上游 DNS（可选调试）：A=localhost:5301/udp+tcp，B=localhost:5302/udp+tcp
+#
+# 命令行触发整区刷新 / 查看状态：
+curl -X POST http://localhost:8000/api/zone/refresh
+curl http://localhost:8000/api/zone/status
+curl "http://localhost:8000/api/zone/query?name=git.corp.local"   # 绕开缓存直查备上游
+# 也可直接打备上游控制口：
+curl -X POST http://localhost:8302/zone/refresh
 ```
+
+改 `zones/test.zone` 后（例如把 serial 加一、删掉某条 A），到网页点
+“从主上游刷新整区”，或 `POST /api/zone/refresh`，即可看到新序列号与记录变化。
 
 ### 本地直接运行
 
@@ -94,9 +155,20 @@ uvicorn dns_forwarder.main:app --port 8000
 | GET | `/api/rules` | 规则列表（含版本号） |
 | PUT | `/api/rules` | 新增/修改规则，返回精确剔除的缓存域名 |
 | DELETE | `/api/rules?suffix=` | 删除非默认规则 |
-| GET | `/api/resolve?name=` | 试查 A 记录 |
+| GET | `/api/resolve?name=` | 试查 A 记录（走规则 + TTL 缓存） |
+| POST/GET | `/api/zone/refresh` | 备上游整区 AXFR 刷新；可带 `primary_host`/`primary_port`/`zone` 临时指定主上游 |
+| GET | `/api/zone/status` | 副本状态：`has_replica`、在用 `serial`/`in_use_serial`、A 记录、最近结果、在途刷新数 |
+| GET | `/api/zone/lookup?name=` | 直接从 Web 进程内在用区查权威 A（无副本时 `NO_REPLICA`） |
+| GET | `/api/zone/query?name=` | **绕开转发缓存**直接 DNS 查询备上游 A，返回地址/TTL/AA 标志 |
+| GET | `/api/upstreams/{id}/query?name=` | 同上，指定任意注册上游直查 |
 | GET | `/api/cache` | 缓存条目与统计 |
 | DELETE | `/api/cache` | 清空缓存 |
+
+> 整区接口另提供常见路径别名：`/api/secondary/refresh|status|query`、
+> `/api/zones/...`、`/api/replica/...`、`/api/direct-query`、`/api/axfr` 等。
+> compose 中 Web 的刷新/状态通过 `SECONDARY_CONTROL_URL` 代理给备上游控制口
+> （`POST/GET :8080/zone/refresh`、`GET :8080/zone/status`），由真正对外权威应答的
+> upstream-b 换区；未配置该变量时由 Web 进程内的 `SecondaryZone` 直接 AXFR。
 
 ## 测试
 

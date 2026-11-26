@@ -65,6 +65,43 @@
 </header>
 
 <main>
+  <!-- 备上游整区同步 -->
+  <section class="panel full">
+    <h2>备上游整区刷新（TCP AXFR）
+      <span class="muted" style="font-weight:400">主上游读区文件 · 多消息传送 · 校验首尾 SOA 后整体换区</span>
+      <button id="btn-zone-refresh" style="margin-left:auto">从主上游刷新整区</button>
+    </h2>
+    <div id="flash-zone" class="flash"></div>
+    <div class="result-box">
+      <div class="kv" style="grid-template-columns:120px 1fr 120px 1fr">
+        <div class="k">副本状态</div><div id="zone-replica-state">加载中…</div>
+        <div class="k">在用序列号</div><div class="mono" id="zone-serial">—</div>
+        <div class="k">区名</div><div class="mono" id="zone-name">—</div>
+        <div class="k">主上游</div><div class="mono" id="zone-primary">—</div>
+        <div class="k">最近结果</div><div id="zone-last" style="grid-column: 2 / 5">—</div>
+      </div>
+    </div>
+
+    <div class="row" style="margin-top:12px">
+      <input id="direct-name" placeholder="绕开转发缓存，直查备上游 A 记录，如 git.corp.local"
+             style="flex:1;min-width:280px" />
+      <button class="ghost" id="btn-direct-query">直查备上游 A</button>
+      <span id="direct-state" class="muted"></span>
+    </div>
+    <div id="direct-result"></div>
+
+    <table style="margin-top:12px">
+      <thead><tr><th>在用区域名</th><th>A 记录地址</th></tr></thead>
+      <tbody id="zone-records-tbody"></tbody>
+    </table>
+    <p class="muted" style="font-size:12px;margin:8px 0 0">
+      首次同步前显示“无副本”；传送期间 DNS 照常由旧区权威应答。只有收齐整区、
+      首尾均为该区且内容一致的 SOA 才整体换区，已删除记录随即查不到；中断或校验失败沿用旧区。
+      刷新可重叠，收齐即按启用当时的在用序列号比较：RFC 1982 32 位循环序号下只启用更新的副本，
+      相同或恰差半圈（2³¹）时沿用在用副本。
+    </p>
+  </section>
+
   <!-- 上游与延迟 -->
   <section class="panel">
     <h2>本地上游与答复延迟 <span class="muted" style="font-weight:400" id="up-hint"></span></h2>
@@ -290,18 +327,137 @@ async function loadCache() {
   }).join("") || '<tr><td colspan="7" class="muted">暂无缓存</td></tr>';
 }
 
+// ---------- 备上游整区同步 ----------
+function reasonText(r) {
+  const map = {
+    first_sync: "首次同步，已启用副本",
+    newer_serial: "序列号更新，已整体换区",
+    same_serial: "序列号相同，沿用在用副本",
+    older_serial: "副本更旧，不予启用",
+    half_circle: "与在用序列号恰差半圈，新旧未定义，沿用在用副本",
+    transfer_interrupted: "传送中断，沿用旧区",
+    validation_failed: "首尾 SOA 校验失败，沿用旧区",
+    transfer_failed: "刷新失败，沿用旧区",
+  };
+  return map[r] || r || "";
+}
+
+async function loadZoneStatus() {
+  let s;
+  try { s = await api("/api/zone/status"); }
+  catch (e) {
+    $("zone-replica-state").innerHTML = '<span class="tag nx">状态不可用</span>';
+    $("zone-last").textContent = e.message;
+    return;
+  }
+  if (s.has_replica) {
+    $("zone-replica-state").innerHTML = '<span class="tag ok">已有副本 · 权威应答中</span>' +
+      (s.in_flight ? ` <span class="tag hit">${s.in_flight} 个刷新在途</span>` : "");
+    $("zone-serial").innerHTML = `<b style="color:var(--green)">${s.in_use_serial ?? s.serial}</b>`;
+  } else {
+    $("zone-replica-state").innerHTML = '<span class="tag nx">无副本</span>' +
+      (s.in_flight ? ` <span class="tag hit">${s.in_flight} 个刷新在途</span>` : " 首次同步尚未完成");
+    $("zone-serial").innerHTML = '<span class="muted">无副本</span>';
+  }
+  $("zone-name").textContent = s.zone || "—";
+  $("zone-primary").textContent = s.primary ||
+    [s.primary_host, s.primary_port].filter(Boolean).join(":") || "—";
+
+  const lr = s.last_result;
+  if (lr) {
+    const tag = lr.ok && lr.activated ? '<span class="tag ok">已启用</span>'
+      : lr.ok ? '<span class="tag warn">未换区</span>'
+      : '<span class="tag nx">失败</span>';
+    $("zone-last").innerHTML =
+      `${tag} <span>${reasonText(lr.reason || lr.event)}</span>` +
+      (lr.candidate_serial != null ? ` <span class="muted mono">(候选 ${lr.candidate_serial}` +
+        (lr.active_serial != null ? ` / 在用 ${lr.active_serial}` : "") + `)</span>` : "") +
+      (lr.error ? `<div class="muted" style="color:var(--red)">${lr.error}</div>` : "");
+  } else {
+    $("zone-last").textContent = "尚未发起过刷新";
+  }
+
+  const recs = s.a_records || {};
+  const names = Object.keys(recs).sort();
+  $("zone-records-tbody").innerHTML = names.length
+    ? names.map(n => `<tr><td class="mono">${n}</td><td class="mono">${
+        (recs[n] || []).map(a => `<span class="addr">${a}</span>`).join(" ")}</td></tr>`).join("")
+    : '<tr><td colspan="2" class="muted">在用区暂无 A 记录（或尚无副本）</td></tr>';
+}
+
+async function refreshZone(btn) {
+  btn.disabled = true;
+  const old = btn.textContent;
+  btn.textContent = "AXFR 传送中…";
+  $("flash-zone").className = "flash";
+  try {
+    const r = await api("/api/zone/refresh", {method: "POST"});
+    if (r.ok && r.activated) {
+      flash("flash-zone", `刷新完成：${reasonText(r.reason)}，在用序列号 ${r.active_serial}`);
+    } else if (r.ok) {
+      flash("flash-zone", `副本已收齐但未启用：${reasonText(r.reason)}（在用 ${r.active_serial}）`);
+    } else {
+      flash("flash-zone", `${reasonText(r.reason)}：${r.error || r.message || ""}`, false);
+    }
+    await loadZoneStatus();
+  } catch (e) {
+    flash("flash-zone", "刷新请求失败: " + e.message, false);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+}
+
+async function directQuery() {
+  const name = $("direct-name").value.trim();
+  if (!name) return;
+  const btn = $("btn-direct-query");
+  btn.disabled = true;
+  $("direct-state").innerHTML = '<span class="spinner"></span> 直查备上游（绕过缓存）';
+  try {
+    const r = await api(`/api/zone/query?name=${encodeURIComponent(name)}`);
+    const tag = r.status === "OK" ? '<span class="tag ok">OK</span>'
+      : r.status === "ERROR" ? '<span class="tag nx">ERROR</span>'
+      : `<span class="tag nx">${r.status}</span>`;
+    const aa = r.authoritative
+      ? '<span class="tag ok">AA 权威</span>'
+      : '<span class="tag warn">非权威</span>';
+    const body = r.status === "OK"
+      ? `<div class="kv" style="display:grid;grid-template-columns:90px 1fr;gap:4px 12px;margin-top:8px">
+          <div class="k muted">地址</div><div class="mono">${
+            r.addresses.map(a => `<span class="addr">${a}</span>`).join(" ")}</div>
+          <div class="k muted">TTL</div><div class="mono">${r.ttl}s</div>
+        </div>`
+      : `<div style="margin-top:8px">${r.error ? r.error : "无 A 记录"}</div>`;
+    $("direct-result").innerHTML =
+      `<div class="result-box" style="margin-top:10px">${tag} ${aa}
+        <span class="muted" style="margin-left:6px">${r.name} · ${r.upstream_id || r.upstream || ""}
+        ${r.address ? "· " + r.address : ""} · ${r.elapsed_ms ?? ""}ms · 未经过转发缓存</span>${body}</div>`;
+  } catch (e) {
+    $("direct-result").innerHTML =
+      `<div class="result-box" style="margin-top:10px"><span class="tag nx">ERROR</span> ${e.message}</div>`;
+  } finally {
+    btn.disabled = false;
+    $("direct-state").textContent = "";
+  }
+}
+
 // ---------- 初始化 ----------
 $("btn-save-rule").onclick = saveRule;
 $("btn-query").onclick = doQuery;
 $("query-name").addEventListener("keydown", e => { if (e.key === "Enter") doQuery(); });
 $("new-suffix").addEventListener("keydown", e => { if (e.key === "Enter") saveRule(); });
+$("btn-zone-refresh").onclick = function () { refreshZone(this); };
+$("btn-direct-query").onclick = directQuery;
+$("direct-name").addEventListener("keydown", e => { if (e.key === "Enter") directQuery(); });
 $("btn-clear-cache").onclick = async () => {
   await api("/api/cache", {method: "DELETE"});
   loadCache();
 };
-loadUpstreams(); loadRules(); loadCache();
+loadUpstreams(); loadRules(); loadCache(); loadZoneStatus();
 setInterval(loadCache, 3000);
 setInterval(loadUpstreams, 5000);
+setInterval(loadZoneStatus, 3000);
 </script>
 </body>
 </html>
